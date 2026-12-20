@@ -397,6 +397,24 @@ namespace ClaudeGaugeApp
                 }
                 catch (Exception ex) { sb.AppendLine("읽기 오류: " + Short(ex.Message)); }
             }
+            try
+            {
+                List<KeyValuePair<string, string>> cms = CredMan.ReadAll();
+                sb.AppendLine("Windows 자격 증명 관리자의 Claude 항목: " + cms.Count + "개");
+                foreach (KeyValuePair<string, string> cred in cms)
+                {
+                    string keys = "-";
+                    try
+                    {
+                        Dictionary<string, object> r2 = MiniJson.Parse(cred.Value) as Dictionary<string, object>;
+                        Dictionary<string, object> o2 = FindOauth(r2);
+                        keys = KeyList(r2) + (o2 != null ? " / 토큰 키: " + KeyList(o2) : "");
+                    }
+                    catch { keys = "(JSON 아님, " + cred.Value.Length + "자)"; }
+                    sb.AppendLine("  - " + cred.Key + " : " + keys);
+                }
+            }
+            catch (Exception ex) { sb.AppendLine("자격 증명 관리자 읽기 오류: " + Short(ex.Message)); }
             sb.AppendLine("CLAUDE_CODE_OAUTH_TOKEN 환경변수: " + (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CLAUDE_CODE_OAUTH_TOKEN")) ? "없음" : "있음"));
             return sb.ToString();
         }
@@ -407,14 +425,31 @@ namespace ClaudeGaugeApp
             try
             {
                 string path = Path.Combine(ConfigDir(), ".credentials.json");
-                if (!File.Exists(path))
+                Dictionary<string, object> oauth = null;
+                bool haveFile = File.Exists(path);
+                if (haveFile)
+                {
+                    string json;
+                    using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
+                        json = sr.ReadToEnd();
+                    oauth = FindOauth(MiniJson.Parse(json) as Dictionary<string, object>);
+                }
+                if (oauth == null || !oauth.ContainsKey("accessToken") || oauth["accessToken"] == null)
+                {
+                    // 새 Claude Code는 로그인을 Windows 자격 증명 관리자에 저장해요
+                    foreach (KeyValuePair<string, string> cred in CredMan.ReadAll())
+                    {
+                        try
+                        {
+                            Dictionary<string, object> o2 = FindOauth(MiniJson.Parse(cred.Value) as Dictionary<string, object>);
+                            if (o2 != null && o2.ContainsKey("accessToken") && o2["accessToken"] != null) { oauth = o2; break; }
+                        }
+                        catch { }
+                    }
+                }
+                if (oauth == null && !haveFile)
                     return Fail("Claude Code 로그인 정보가 없어요. 이 PC에서 Claude Code로 로그인해 주세요");
-                string json;
-                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
-                    json = sr.ReadToEnd();
-                Dictionary<string, object> root = MiniJson.Parse(json) as Dictionary<string, object>;
-                Dictionary<string, object> oauth = FindOauth(root);
                 if (oauth == null || !oauth.ContainsKey("accessToken") || oauth["accessToken"] == null)
                 {
                     SubResult nt = Fail("로그인 토큰을 찾지 못했어요. 우클릭 메뉴의 '로그인 상태 진단'을 눌러 주세요");
@@ -523,6 +558,79 @@ namespace ClaudeGaugeApp
     }
 
     // ------------------------------------------------------------------ token renew (runs the official claude once)
+    // ------------------------------------------------------------------ Windows Credential Manager (new Claude Code login storage)
+    static class CredMan
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct CREDENTIAL
+        {
+            public uint Flags;
+            public uint Type;
+            public string TargetName;
+            public string Comment;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+            public uint CredentialBlobSize;
+            public IntPtr CredentialBlob;
+            public uint Persist;
+            public uint AttributeCount;
+            public IntPtr Attributes;
+            public string TargetAlias;
+            public string UserName;
+        }
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool CredEnumerate(string filter, uint flags, out uint count, out IntPtr credentials);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        static extern void CredFree(IntPtr buffer);
+
+        static string Decode(byte[] b)
+        {
+            if (b == null || b.Length == 0) return "";
+            string t = Encoding.UTF8.GetString(b).Trim('\0', '\uFEFF', ' ', '\r', '\n');
+            if (!t.StartsWith("{"))
+            {
+                string u = Encoding.Unicode.GetString(b).Trim('\0', '\uFEFF', ' ', '\r', '\n');
+                if (u.StartsWith("{")) return u;
+            }
+            if (t.IndexOf('\0') >= 0) t = t.Replace("\0", "");
+            return t;
+        }
+
+        // "Claude Code" 로 시작하는 자격 증명 항목들: (이름, 내용)
+        public static List<KeyValuePair<string, string>> ReadAll()
+        {
+            List<KeyValuePair<string, string>> res = new List<KeyValuePair<string, string>>();
+            Dictionary<string, bool> seen = new Dictionary<string, bool>();
+            string[] filters = { "Claude Code*", "claude*" };
+            foreach (string f in filters)
+            {
+                try
+                {
+                    uint count; IntPtr arr;
+                    if (!CredEnumerate(f, 0, out count, out arr)) continue;
+                    try
+                    {
+                        for (int i = 0; i < (int)count; i++)
+                        {
+                            IntPtr cp = Marshal.ReadIntPtr(arr, i * IntPtr.Size);
+                            CREDENTIAL c = (CREDENTIAL)Marshal.PtrToStructure(cp, typeof(CREDENTIAL));
+                            string name = c.TargetName ?? "";
+                            if (seen.ContainsKey(name)) continue;
+                            seen[name] = true;
+                            byte[] blob = new byte[c.CredentialBlobSize];
+                            if (c.CredentialBlobSize > 0 && c.CredentialBlob != IntPtr.Zero)
+                                Marshal.Copy(c.CredentialBlob, blob, 0, blob.Length);
+                            res.Add(new KeyValuePair<string, string>(name, Decode(blob)));
+                        }
+                    }
+                    finally { CredFree(arr); }
+                }
+                catch { }
+            }
+            return res;
+        }
+    }
+
     static class TokenRefresher
     {
         public static string FindClaude()
@@ -638,7 +746,7 @@ namespace ClaudeGaugeApp
     // ------------------------------------------------------------------ app info / paths
     static class AppInfo
     {
-        public const int AppVersion = 6;
+        public const int AppVersion = 7;
 
         public static string DataDir()
         {
