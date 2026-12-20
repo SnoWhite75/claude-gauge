@@ -430,6 +430,37 @@ namespace ClaudeGaugeApp
                 sb.AppendLine("상태줄 연결: " + (st0.IndexOf("--statusline") >= 0 ? "됨" : "안 됨"));
             }
             catch { }
+            try
+            {
+                sb.AppendLine("설정 폴더 안 파일(이름만):");
+                foreach (string fpath in Directory.GetFileSystemEntries(dir))
+                {
+                    string nm = Path.GetFileName(fpath);
+                    if (Directory.Exists(fpath)) sb.AppendLine("  [폴더] " + nm);
+                    else sb.AppendLine("  " + nm + " (" + new FileInfo(fpath).Length + " bytes)");
+                }
+                string cj = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude.json");
+                if (File.Exists(cj))
+                {
+                    Dictionary<string, object> cr = MiniJson.Parse(File.ReadAllText(cj, Encoding.UTF8)) as Dictionary<string, object>;
+                    sb.AppendLine(".claude.json 최상위 항목: " + KeyList(cr));
+                }
+                foreach (string baseDir in new string[] { Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) })
+                {
+                    foreach (string cd in Directory.GetDirectories(baseDir, "*laude*"))
+                        sb.AppendLine("앱 데이터 폴더: " + cd);
+                }
+                using (RegistryKey rk = Registry.CurrentUser.OpenSubKey("Environment"))
+                {
+                    if (rk != null)
+                    {
+                        bool has = false;
+                        foreach (string vn in rk.GetValueNames()) if (vn.StartsWith("CLAUDE", StringComparison.OrdinalIgnoreCase) || vn.StartsWith("ANTHROPIC", StringComparison.OrdinalIgnoreCase)) { sb.AppendLine("사용자 환경변수(이름만): " + vn); has = true; }
+                        if (!has) sb.AppendLine("사용자 환경변수 중 CLAUDE/ANTHROPIC 항목: 없음");
+                    }
+                }
+            }
+            catch (Exception ex) { sb.AppendLine("파일 목록 오류: " + Short(ex.Message)); }
             sb.AppendLine("CLAUDE_CODE_OAUTH_TOKEN 환경변수: " + (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CLAUDE_CODE_OAUTH_TOKEN")) ? "없음" : "있음"));
             return sb.ToString();
         }
@@ -749,6 +780,9 @@ namespace ClaudeGaugeApp
             double f, w; DateTime fr, wr;
             sb.AppendLine("사용률 해석: " + (ParseStream(outp, out f, out fr, out w, out wr) ? "성공 (5시간 " + f.ToString("F1", CultureInfo.InvariantCulture) + "%, 주간 " + w.ToString("F1", CultureInfo.InvariantCulture) + "%)" : "값을 찾지 못함"));
             if (err.Length > 0) sb.AppendLine("오류 출력: " + (err.Length > 400 ? err.Substring(0, 400) + "..." : err));
+            string uerr;
+            string uo = TokenRefresher.CaptureFull("-p \"/usage\"", 60000, out uerr).Trim();
+            sb.AppendLine("/usage 시험: " + (uo.Length == 0 ? "(출력 없음) " + uerr : (uo.Length > 700 ? uo.Substring(0, 700) + "..." : uo)));
             return sb.ToString();
         }
 
@@ -1076,7 +1110,7 @@ namespace ClaudeGaugeApp
     // ------------------------------------------------------------------ app info / paths
     static class AppInfo
     {
-        public const int AppVersion = 10;
+        public const int AppVersion = 11;
 
         public static string DataDir()
         {
