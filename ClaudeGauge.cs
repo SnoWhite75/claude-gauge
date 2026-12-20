@@ -364,6 +364,28 @@ namespace ClaudeGaugeApp
         }
 
         // 로그인 정보의 "항목 이름"만 보여줘요. 토큰 값은 절대 포함하지 않아요.
+        static void ListTree(StringBuilder sb, string path, int depth, int maxDepth)
+        {
+            try
+            {
+                if (!Directory.Exists(path)) return;
+                string pad = new string(' ', depth * 2);
+                int n = 0;
+                foreach (string e in Directory.GetFileSystemEntries(path))
+                {
+                    if (++n > 25) { sb.AppendLine(pad + "..."); break; }
+                    string nm = Path.GetFileName(e);
+                    if (Directory.Exists(e))
+                    {
+                        sb.AppendLine(pad + "[폴더] " + nm);
+                        if (depth < maxDepth) ListTree(sb, e, depth + 1, maxDepth);
+                    }
+                    else sb.AppendLine(pad + nm + " (" + new FileInfo(e).Length + " bytes)");
+                }
+            }
+            catch { }
+        }
+
         public static string Diagnose()
         {
             StringBuilder sb = new StringBuilder();
@@ -448,8 +470,13 @@ namespace ClaudeGaugeApp
                 foreach (string baseDir in new string[] { Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) })
                 {
                     foreach (string cd in Directory.GetDirectories(baseDir, "*laude*"))
+                    {
                         sb.AppendLine("앱 데이터 폴더: " + cd);
+                        string low = cd.ToLowerInvariant();
+                        if (low.EndsWith("claude code") || low.EndsWith("claude-cli-nodejs")) ListTree(sb, cd, 1, 3);
+                    }
                 }
+                ListTree(sb, Path.Combine(dir, "state"), 1, 2);
                 using (RegistryKey rk = Registry.CurrentUser.OpenSubKey("Environment"))
                 {
                     if (rk != null)
@@ -1110,7 +1137,7 @@ namespace ClaudeGaugeApp
     // ------------------------------------------------------------------ app info / paths
     static class AppInfo
     {
-        public const int AppVersion = 11;
+        public const int AppVersion = 12;
 
         public static string DataDir()
         {
