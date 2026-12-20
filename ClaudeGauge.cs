@@ -142,6 +142,8 @@ namespace ClaudeGaugeApp
         public string Plan = "";
         public bool Backoff;
         public bool Expired;
+        public string Note = "";
+        public bool Stale;
     }
 
     class ApiResult
@@ -415,11 +417,29 @@ namespace ClaudeGaugeApp
                 }
             }
             catch (Exception ex) { sb.AppendLine("자격 증명 관리자 읽기 오류: " + Short(ex.Message)); }
+            try
+            {
+                string rp = StatusBridge.FilePath();
+                sb.AppendLine("상태줄 데이터(rate.json): " + (File.Exists(rp) ? "있음 (수정 " + new FileInfo(rp).LastWriteTime.ToString("yyyy-MM-dd HH:mm") + ")" : "없음"));
+                string sp = Path.Combine(dir, "settings.json");
+                string st0 = File.Exists(sp) ? File.ReadAllText(sp, Encoding.UTF8) : "";
+                sb.AppendLine("상태줄 연결: " + (st0.IndexOf("--statusline") >= 0 ? "됨" : "안 됨"));
+            }
+            catch { }
             sb.AppendLine("CLAUDE_CODE_OAUTH_TOKEN 환경변수: " + (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CLAUDE_CODE_OAUTH_TOKEN")) ? "없음" : "있음"));
             return sb.ToString();
         }
 
         public static SubResult FetchSub()
+        {
+            SubResult r = FetchSubApi();
+            if (r.Ok) return r;
+            SubResult b = StatusBridge.Read();
+            if (b != null) { b.Plan = r.Plan; return b; }
+            return r;
+        }
+
+        static SubResult FetchSubApi()
         {
             string token = null, plan = "";
             try
@@ -558,6 +578,136 @@ namespace ClaudeGaugeApp
     }
 
     // ------------------------------------------------------------------ token renew (runs the official claude once)
+    // ------------------------------------------------------------------ Claude Code status line bridge (no token needed)
+    // Claude Code가 상태줄 명령에 넘겨주는 JSON 안의 rate_limits 를 파일로 저장해 두고 읽어요.
+    static class StatusBridge
+    {
+        public static string FilePath() { return Path.Combine(AppInfo.DataDir(), "rate.json"); }
+
+        static DateTime FromEpoch(double v)
+        {
+            if (v > 1e11) v /= 1000.0;
+            return new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(v);
+        }
+
+        static double ToEpochSec(DateTime t)
+        {
+            if (t == DateTime.MinValue) return 0;
+            return (t - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+        }
+
+        static DateTime ParseReset(object r)
+        {
+            if (r == null) return DateTime.MinValue;
+            try
+            {
+                string str = r as string;
+                if (str != null)
+                {
+                    DateTime t;
+                    if (DateTime.TryParse(str, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out t)) return t;
+                    double dd;
+                    if (double.TryParse(str, NumberStyles.Float, CultureInfo.InvariantCulture, out dd)) return FromEpoch(dd);
+                    return DateTime.MinValue;
+                }
+                return FromEpoch(Convert.ToDouble(r, CultureInfo.InvariantCulture));
+            }
+            catch { return DateTime.MinValue; }
+        }
+
+        static void ReadWin(Dictionary<string, object> rl, string[] names, out double pct, out DateTime reset)
+        {
+            pct = -1; reset = DateTime.MinValue;
+            foreach (string n in names)
+            {
+                object o;
+                if (!rl.TryGetValue(n, out o)) continue;
+                Dictionary<string, object> d = o as Dictionary<string, object>;
+                if (d == null) continue;
+                object u;
+                if (d.TryGetValue("used_percentage", out u) && u != null) pct = Convert.ToDouble(u, CultureInfo.InvariantCulture);
+                else if (d.TryGetValue("utilization", out u) && u != null) pct = Convert.ToDouble(u, CultureInfo.InvariantCulture);
+                object r;
+                if (d.TryGetValue("resets_at", out r)) reset = ParseReset(r);
+                return;
+            }
+        }
+
+        // `ClaudeGauge.exe --statusline` : 표준입력의 JSON 을 읽어 파일에 저장하고 짧은 글자를 출력해요
+        public static void Run()
+        {
+            string json = "";
+            try
+            {
+                using (StreamReader sr = new StreamReader(Console.OpenStandardInput(), Encoding.UTF8))
+                    json = sr.ReadToEnd();
+            }
+            catch { }
+            string text = "";
+            try
+            {
+                Dictionary<string, object> root = MiniJson.Parse(json) as Dictionary<string, object>;
+                object o;
+                Dictionary<string, object> rl = (root != null && root.TryGetValue("rate_limits", out o)) ? o as Dictionary<string, object> : null;
+                if (rl != null)
+                {
+                    double f, w; DateTime fr, wr;
+                    ReadWin(rl, new string[] { "five_hour", "session" }, out f, out fr);
+                    ReadWin(rl, new string[] { "seven_day", "weekly" }, out w, out wr);
+                    if (f >= 0 || w >= 0)
+                    {
+                        double nowMs = (DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
+                        string c = "{\"t\":" + nowMs.ToString("F0", CultureInfo.InvariantCulture) +
+                                   ",\"f\":" + f.ToString("F1", CultureInfo.InvariantCulture) +
+                                   ",\"fr\":" + ToEpochSec(fr).ToString("F0", CultureInfo.InvariantCulture) +
+                                   ",\"w\":" + w.ToString("F1", CultureInfo.InvariantCulture) +
+                                   ",\"wr\":" + ToEpochSec(wr).ToString("F0", CultureInfo.InvariantCulture) + "}";
+                        File.WriteAllText(FilePath(), c, new UTF8Encoding(false));
+                        text = "5h " + (f >= 0 ? Math.Round(f).ToString(CultureInfo.InvariantCulture) + "%" : "-") + "  7d " + (w >= 0 ? Math.Round(w).ToString(CultureInfo.InvariantCulture) + "%" : "-");
+                    }
+                }
+            }
+            catch { }
+            try
+            {
+                byte[] b = Encoding.UTF8.GetBytes(text);
+                using (Stream so = Console.OpenStandardOutput()) so.Write(b, 0, b.Length);
+            }
+            catch { }
+        }
+
+        // 저장된 값을 읽어요. 없으면 null
+        public static SubResult Read()
+        {
+            try
+            {
+                string path = FilePath();
+                if (!File.Exists(path)) return null;
+                Dictionary<string, object> d = MiniJson.Parse(File.ReadAllText(path, Encoding.UTF8)) as Dictionary<string, object>;
+                if (d == null) return null;
+                double tMs = Convert.ToDouble(d["t"], CultureInfo.InvariantCulture);
+                DateTime saved = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(tMs);
+                double f = Convert.ToDouble(d["f"], CultureInfo.InvariantCulture);
+                double w = Convert.ToDouble(d["w"], CultureInfo.InvariantCulture);
+                double fr = Convert.ToDouble(d["fr"], CultureInfo.InvariantCulture);
+                double wr = Convert.ToDouble(d["wr"], CultureInfo.InvariantCulture);
+                SubResult r = new SubResult();
+                r.Ok = true;
+                r.FiveReset = fr > 0 ? FromEpoch(fr) : DateTime.MinValue;
+                r.WeekReset = wr > 0 ? FromEpoch(wr) : DateTime.MinValue;
+                DateTime now = DateTime.UtcNow;
+                // 리셋 시각이 지났으면 새 구간이 시작된 거예요
+                r.Five = (f >= 0 && r.FiveReset != DateTime.MinValue && now > r.FiveReset) ? 0 : f;
+                r.Week = (w >= 0 && r.WeekReset != DateTime.MinValue && now > r.WeekReset) ? 0 : w;
+                if (r.Five < 0 && r.Week < 0) return null;
+                r.Stale = (now - saved).TotalMinutes > 20;
+                r.Note = "Claude Code 상태줄 데이터 · " + saved.ToLocalTime().ToString("HH:mm") + " 기준";
+                return r;
+            }
+            catch { return null; }
+        }
+    }
+
     // ------------------------------------------------------------------ Windows Credential Manager (new Claude Code login storage)
     static class CredMan
     {
@@ -746,7 +896,7 @@ namespace ClaudeGaugeApp
     // ------------------------------------------------------------------ app info / paths
     static class AppInfo
     {
-        public const int AppVersion = 7;
+        public const int AppVersion = 8;
 
         public static string DataDir()
         {
@@ -1183,6 +1333,7 @@ namespace ClaudeGaugeApp
             menu.Items.Add(MI("로그인 갱신  (Claude Code를 한 번 실행)", delegate { StartTokenRefresh(true); }));
             miAutoRenew = MI("만료되면 자동으로 갱신", delegate { st.AutoRenew = !st.AutoRenew; st.Save(); });
             menu.Items.Add(miAutoRenew);
+            menu.Items.Add(MI("상태줄 연결 (토큰 없이 사용량 받기)...", delegate { InstallStatusLine(); }));
             menu.Items.Add(MI("로그인 상태 진단...", delegate { StartDiagnose(); }));
             menu.Items.Add(new ToolStripSeparator());
 
@@ -1553,6 +1704,51 @@ namespace ClaudeGaugeApp
             Invalidate();
         }
 
+        void InstallStatusLine()
+        {
+            string exe = Application.ExecutablePath.Replace('\\', '/');
+            if (exe.IndexOf(' ') >= 0)
+            {
+                MessageBox.Show("프로그램 경로에 공백이 있어서 자동 연결이 어려워요.\r\n공백 없는 폴더(예: C:\\ClaudeGauge)로 옮긴 뒤 다시 눌러 주세요.\r\n\r\n현재 위치: " + exe, "상태줄 연결");
+                return;
+            }
+            string path = Path.Combine(Fetcher.ConfigDir(), "settings.json");
+            string cur = "";
+            try { if (File.Exists(path)) cur = File.ReadAllText(path, Encoding.UTF8); }
+            catch (Exception ex) { MessageBox.Show("settings.json 을 읽지 못했어요: " + ex.Message, "상태줄 연결"); return; }
+            string t = cur.Trim();
+            if (t.IndexOf("--statusline") >= 0) { MessageBox.Show("이미 연결돼 있어요.\r\nClaude Code에서 대화를 한 번 주고받으면 값이 들어와요.", "상태줄 연결"); return; }
+            if (t.IndexOf("\"statusLine\"") >= 0)
+            {
+                MessageBox.Show("settings.json 에 이미 다른 상태줄이 설정돼 있어요.\r\n기존 설정을 지키려고 덮어쓰지 않았어요.\r\n\r\n직접 바꾸려면 statusLine 의 command 를 아래로 바꾸세요:\r\n" + exe + " --statusline", "상태줄 연결");
+                return;
+            }
+            string entry = "\"statusLine\": {\"type\": \"command\", \"command\": \"" + exe + " --statusline\"}";
+            string result;
+            if (t.Length == 0 || t == "{}") result = "{\r\n  " + entry + "\r\n}\r\n";
+            else if (t.StartsWith("{"))
+            {
+                int i = cur.IndexOf('{');
+                string rest = cur.Substring(i + 1);
+                bool empty = rest.TrimStart().StartsWith("}");
+                result = cur.Substring(0, i + 1) + "\r\n  " + entry + (empty ? "" : ",") + rest;
+            }
+            else { MessageBox.Show("settings.json 형식이 예상과 달라서 건드리지 않았어요.", "상태줄 연결"); return; }
+            DialogResult dr = MessageBox.Show(
+                "Claude Code 설정(settings.json)에 아래 한 줄을 추가할게요.\r\n\r\n" + entry +
+                "\r\n\r\nClaude Code가 대화할 때마다 사용량 숫자를 이 앱에 넘겨줘요. 토큰은 쓰지 않아요.\r\n원래 파일은 settings.json.bak-gauge 로 백업해 둘게요.\r\n\r\n진행할까요?",
+                "상태줄 연결", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (dr != DialogResult.Yes) return;
+            try
+            {
+                if (File.Exists(path)) File.Copy(path, path + ".bak-gauge", true);
+                else Directory.CreateDirectory(Path.GetDirectoryName(path));
+                File.WriteAllText(path, result, new UTF8Encoding(false));
+                MessageBox.Show("연결했어요.\r\nClaude Code에서 대화를 한 번 주고받으면(이미 열려 있다면 새로 열기) 게이지에 값이 들어와요.", "상태줄 연결");
+            }
+            catch (Exception ex) { MessageBox.Show("저장하지 못했어요: " + ex.Message, "상태줄 연결"); }
+        }
+
         void StartDiagnose()
         {
             ThreadPool.QueueUserWorkItem(delegate
@@ -1636,7 +1832,7 @@ namespace ClaudeGaugeApp
             if (!string.IsNullOrEmpty(r.Plan)) plan = r.Plan;
             if (r.Ok)
             {
-                subHave = true; subStale = false; subMsg = "";
+                subHave = true; subStale = r.Stale; subMsg = r.Note;
                 fiveUsed = r.Five; weekUsed = r.Week;
                 fiveReset = r.FiveReset; weekReset = r.WeekReset;
                 subUpdated = DateTime.Now;
@@ -1997,6 +2193,7 @@ namespace ClaudeGaugeApp
         [STAThread]
         static void Main(string[] args)
         {
+            if (args.Length > 0 && args[0] == "--statusline") { StatusBridge.Run(); return; }
             try { Native.SetProcessDPIAware(); } catch { }
             foreach (string a in args) if (a == "--updated") JustUpdated = true;
             bool created;
