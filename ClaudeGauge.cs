@@ -331,6 +331,76 @@ namespace ClaudeGaugeApp
 
         static SubResult Fail(string msg) { SubResult r = new SubResult(); r.Msg = msg; return r; }
 
+        static string KeyList(Dictionary<string, object> d)
+        {
+            if (d == null) return "-";
+            List<string> k = new List<string>(d.Keys);
+            return k.Count == 0 ? "(비어 있음)" : string.Join(", ", k.ToArray());
+        }
+
+        // claudeAiOauth 항목을 먼저 찾고, 없으면 accessToken 을 가진 다른 항목도 찾아요.
+        static Dictionary<string, object> FindOauth(Dictionary<string, object> root)
+        {
+            if (root == null) return null;
+            object o;
+            if (root.TryGetValue("claudeAiOauth", out o))
+            {
+                Dictionary<string, object> d0 = o as Dictionary<string, object>;
+                if (d0 != null) return d0;
+            }
+            foreach (KeyValuePair<string, object> kv in root)
+            {
+                Dictionary<string, object> d = kv.Value as Dictionary<string, object>;
+                if (d != null && d.ContainsKey("accessToken")) return d;
+            }
+            if (root.ContainsKey("accessToken")) return root;
+            return null;
+        }
+
+        // 로그인 정보의 "항목 이름"만 보여줘요. 토큰 값은 절대 포함하지 않아요.
+        public static string Diagnose()
+        {
+            StringBuilder sb = new StringBuilder();
+            string dir = ConfigDir();
+            sb.AppendLine("설정 폴더: " + dir);
+            string path = Path.Combine(dir, ".credentials.json");
+            if (!File.Exists(path))
+            {
+                sb.AppendLine("로그인 파일(.credentials.json): 없음");
+            }
+            else
+            {
+                FileInfo fi = new FileInfo(path);
+                sb.AppendLine("로그인 파일: 있음 (" + fi.Length + " bytes, 수정 " + fi.LastWriteTime.ToString("yyyy-MM-dd HH:mm") + ")");
+                try
+                {
+                    string json;
+                    using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
+                        json = sr.ReadToEnd();
+                    Dictionary<string, object> root = MiniJson.Parse(json) as Dictionary<string, object>;
+                    sb.AppendLine("최상위 항목: " + KeyList(root));
+                    Dictionary<string, object> oauth = FindOauth(root);
+                    if (oauth == null) sb.AppendLine("토큰 항목: 없음");
+                    else
+                    {
+                        sb.AppendLine("토큰 항목의 키: " + KeyList(oauth));
+                        sb.AppendLine("accessToken: " + (oauth.ContainsKey("accessToken") && oauth["accessToken"] != null ? "있음" : "없음"));
+                        sb.AppendLine("refreshToken: " + (oauth.ContainsKey("refreshToken") && oauth["refreshToken"] != null ? "있음" : "없음"));
+                        if (oauth.ContainsKey("expiresAt") && oauth["expiresAt"] != null)
+                        {
+                            long exp = Convert.ToInt64(oauth["expiresAt"], CultureInfo.InvariantCulture);
+                            DateTime t = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(exp).ToLocalTime();
+                            sb.AppendLine("만료 시각: " + t.ToString("yyyy-MM-dd HH:mm") + (t < DateTime.Now ? " (이미 지남)" : ""));
+                        }
+                    }
+                }
+                catch (Exception ex) { sb.AppendLine("읽기 오류: " + Short(ex.Message)); }
+            }
+            sb.AppendLine("CLAUDE_CODE_OAUTH_TOKEN 환경변수: " + (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CLAUDE_CODE_OAUTH_TOKEN")) ? "없음" : "있음"));
+            return sb.ToString();
+        }
+
         public static SubResult FetchSub()
         {
             string token = null, plan = "";
@@ -344,10 +414,13 @@ namespace ClaudeGaugeApp
                 using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
                     json = sr.ReadToEnd();
                 Dictionary<string, object> root = MiniJson.Parse(json) as Dictionary<string, object>;
-                Dictionary<string, object> oauth = null;
-                if (root != null && root.ContainsKey("claudeAiOauth")) oauth = root["claudeAiOauth"] as Dictionary<string, object>;
+                Dictionary<string, object> oauth = FindOauth(root);
                 if (oauth == null || !oauth.ContainsKey("accessToken") || oauth["accessToken"] == null)
-                    return Fail("로그인 정보에 토큰이 없어요. Claude Code에서 다시 로그인해 주세요");
+                {
+                    SubResult nt = Fail("로그인 토큰을 찾지 못했어요. 우클릭 메뉴의 '로그인 상태 진단'을 눌러 주세요");
+                    nt.Expired = true;
+                    return nt;
+                }
                 token = oauth["accessToken"].ToString();
                 if (oauth.ContainsKey("subscriptionType") && oauth["subscriptionType"] != null)
                     plan = oauth["subscriptionType"].ToString().ToUpperInvariant();
@@ -509,6 +582,46 @@ namespace ClaudeGaugeApp
             catch { return -2; }
         }
 
+        // claude 를 실행해 화면에 나오는 글자를 돌려받아요 (로그인 상태 확인용)
+        public static string Capture(string args, int timeoutMs)
+        {
+            string claude = FindClaude();
+            if (claude == null) return "claude 프로그램을 찾지 못했어요";
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                bool viaCmd = claude.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) || claude.EndsWith(".bat", StringComparison.OrdinalIgnoreCase);
+                if (viaCmd) { psi.FileName = "cmd.exe"; psi.Arguments = "/s /c \"\"" + claude + "\" " + args + "\""; }
+                else { psi.FileName = claude; psi.Arguments = args; }
+                psi.WorkingDirectory = Path.GetTempPath();
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardInput = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                StringBuilder sb = new StringBuilder();
+                using (Process p = Process.Start(psi))
+                {
+                    p.OutputDataReceived += delegate(object so, DataReceivedEventArgs ev) { if (ev.Data != null) lock (sb) sb.AppendLine(ev.Data); };
+                    p.ErrorDataReceived += delegate(object so, DataReceivedEventArgs ev) { if (ev.Data != null) lock (sb) sb.AppendLine(ev.Data); };
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
+                    try { p.StandardInput.Close(); } catch { }
+                    if (!p.WaitForExit(timeoutMs))
+                    {
+                        try { p.Kill(); } catch { }
+                        return "(시간 초과)";
+                    }
+                    p.WaitForExit();
+                }
+                string t;
+                lock (sb) t = sb.ToString().Trim();
+                if (t.Length > 600) t = t.Substring(0, 600) + "...";
+                return t.Length == 0 ? "(출력 없음)" : t;
+            }
+            catch (Exception ex) { return "실행 오류: " + ex.Message; }
+        }
+
         // 아주 짧은 요청을 한 번 보내면 Claude Code가 스스로 로그인 토큰을 갱신해요.
         public static bool Run(out string msg)
         {
@@ -525,7 +638,7 @@ namespace ClaudeGaugeApp
     // ------------------------------------------------------------------ app info / paths
     static class AppInfo
     {
-        public const int AppVersion = 5;
+        public const int AppVersion = 6;
 
         public static string DataDir()
         {
@@ -962,6 +1075,7 @@ namespace ClaudeGaugeApp
             menu.Items.Add(MI("로그인 갱신  (Claude Code를 한 번 실행)", delegate { StartTokenRefresh(true); }));
             miAutoRenew = MI("만료되면 자동으로 갱신", delegate { st.AutoRenew = !st.AutoRenew; st.Save(); });
             menu.Items.Add(miAutoRenew);
+            menu.Items.Add(MI("로그인 상태 진단...", delegate { StartDiagnose(); }));
             menu.Items.Add(new ToolStripSeparator());
 
             ToolStripMenuItem show = new ToolStripMenuItem("표시 항목");
@@ -1329,6 +1443,21 @@ namespace ClaudeGaugeApp
                 catch { }
             }
             Invalidate();
+        }
+
+        void StartDiagnose()
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string info = Fetcher.Diagnose();
+                string status = TokenRefresher.Capture("auth status", 20000);
+                string text = info + "\r\nclaude auth status:\r\n" + status;
+                Post(delegate
+                {
+                    try { Clipboard.SetText(text); } catch { }
+                    MessageBox.Show(text + "\r\n\r\n(이 내용은 클립보드에 복사됐어요. 토큰 값은 들어 있지 않아요)", "로그인 상태 진단", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                });
+            });
         }
 
         void StartTokenRefresh(bool manual)
