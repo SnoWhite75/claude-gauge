@@ -54,6 +54,7 @@ namespace ClaudeGaugeApp
         public string UpdateUrl = "https://raw.githubusercontent.com/SnoWhite75/claude-gauge/main/";
         public bool AutoUpdate = true;
         public bool AutoRenew = true;
+        public bool Probe = true;
         public int FailedVersion = 0;
 
         static string FilePath()
@@ -92,6 +93,7 @@ namespace ClaudeGaugeApp
                             case "updateurl": if (v.Length > 0) s.UpdateUrl = v; break;
                             case "autoupdate": s.AutoUpdate = v == "1"; break;
                             case "autorenew": s.AutoRenew = v == "1"; break;
+                            case "probe": s.Probe = v == "1"; break;
                             case "failedver": int.TryParse(v, out s.FailedVersion); break;
                         }
                     }
@@ -125,6 +127,7 @@ namespace ClaudeGaugeApp
                 l.Add("updateurl=" + UpdateUrl);
                 l.Add("autoupdate=" + (AutoUpdate ? "1" : "0"));
                 l.Add("autorenew=" + (AutoRenew ? "1" : "0"));
+                l.Add("probe=" + (Probe ? "1" : "0"));
                 l.Add("failedver=" + FailedVersion);
                 File.WriteAllLines(p, l.ToArray(), Encoding.UTF8);
             }
@@ -144,6 +147,7 @@ namespace ClaudeGaugeApp
         public bool Expired;
         public string Note = "";
         public bool Stale;
+        public DateTime Saved = DateTime.MinValue;
     }
 
     class ApiResult
@@ -430,11 +434,19 @@ namespace ClaudeGaugeApp
             return sb.ToString();
         }
 
+        public static bool ProbeEnabled = true;
+
         public static SubResult FetchSub()
         {
             SubResult r = FetchSubApi();
             if (r.Ok) return r;
             SubResult b = StatusBridge.Read();
+            bool fresh = b != null && (DateTime.UtcNow - b.Saved).TotalMinutes < 10;
+            // 토큰을 못 읽을 때는 claude 를 화면 없이 한 번 실행해서 사용량을 받아와요 (10분에 한 번)
+            if (!fresh && ProbeEnabled && (DateTime.UtcNow - StatusBridge.LastProbe).TotalMinutes >= 10)
+            {
+                if (StatusBridge.ProbeHeadless()) b = StatusBridge.Read();
+            }
             if (b != null) { b.Plan = r.Plan; return b; }
             return r;
         }
@@ -633,6 +645,98 @@ namespace ClaudeGaugeApp
             }
         }
 
+        public static void Save(double f, DateTime fr, double w, DateTime wr)
+        {
+            double nowMs = (DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
+            string c = "{\"t\":" + nowMs.ToString("F0", CultureInfo.InvariantCulture) +
+                       ",\"f\":" + f.ToString("F1", CultureInfo.InvariantCulture) +
+                       ",\"fr\":" + ToEpochSec(fr).ToString("F0", CultureInfo.InvariantCulture) +
+                       ",\"w\":" + w.ToString("F1", CultureInfo.InvariantCulture) +
+                       ",\"wr\":" + ToEpochSec(wr).ToString("F0", CultureInfo.InvariantCulture) + "}";
+            File.WriteAllText(FilePath(), c, new UTF8Encoding(false));
+        }
+
+        // ---- 화면 없이 claude 를 한 번 실행해서 사용량을 받아오는 방법 (사용자가 따로 할 일이 없어요)
+        static DateTime lastProbe = DateTime.MinValue;
+        public static DateTime LastProbe { get { return lastProbe; } }
+
+        static void ReadUnified(Dictionary<string, object> u, string key, ref double pct, ref DateTime reset)
+        {
+            object o;
+            if (!u.TryGetValue(key, out o)) return;
+            Dictionary<string, object> d = o as Dictionary<string, object>;
+            if (d == null) return;
+            object ut;
+            if (d.TryGetValue("utilization", out ut) && ut != null)
+            {
+                double v = Convert.ToDouble(ut, CultureInfo.InvariantCulture);
+                pct = v <= 1.0 ? v * 100.0 : v;
+            }
+            object rs;
+            if (d.TryGetValue("resetsAt", out rs)) reset = ParseReset(rs);
+        }
+
+        static bool ParseStream(string output, out double f, out DateTime fr, out double w, out DateTime wr)
+        {
+            f = -1; w = -1; fr = DateTime.MinValue; wr = DateTime.MinValue;
+            foreach (string line in output.Split('\n'))
+            {
+                string l = line.Trim();
+                if (l.Length < 2 || l[0] != '{' || l.IndexOf("rate_limit_event") < 0) continue;
+                try
+                {
+                    Dictionary<string, object> d = MiniJson.Parse(l) as Dictionary<string, object>;
+                    object o;
+                    if (d == null || !d.TryGetValue("rate_limit_info", out o)) continue;
+                    Dictionary<string, object> info = o as Dictionary<string, object>;
+                    if (info == null) continue;
+                    object uw;
+                    if (info.TryGetValue("unifiedWindows", out uw))
+                    {
+                        Dictionary<string, object> u = uw as Dictionary<string, object>;
+                        if (u != null)
+                        {
+                            ReadUnified(u, "five_hour", ref f, ref fr);
+                            ReadUnified(u, "seven_day", ref w, ref wr);
+                        }
+                    }
+                    object t, ut, rs;
+                    if (info.TryGetValue("rateLimitType", out t) && info.TryGetValue("utilization", out ut) && ut != null)
+                    {
+                        double v = Convert.ToDouble(ut, CultureInfo.InvariantCulture);
+                        v = v <= 1.0 ? v * 100.0 : v;
+                        DateTime rt = DateTime.MinValue;
+                        if (info.TryGetValue("resetsAt", out rs)) rt = ParseReset(rs);
+                        string ty = t as string;
+                        if (ty == "five_hour" && f < 0) { f = v; fr = rt; }
+                        else if (ty == "seven_day" && w < 0) { w = v; wr = rt; }
+                    }
+                }
+                catch { }
+            }
+            return f >= 0 || w >= 0;
+        }
+
+        public static bool ProbeHeadless()
+        {
+            lastProbe = DateTime.UtcNow;
+            string[] argSets = {
+                "-p \".\" --model haiku --output-format stream-json --verbose --no-session-persistence",
+                "-p \".\" --output-format stream-json --verbose"
+            };
+            foreach (string a in argSets)
+            {
+                string outp = TokenRefresher.CaptureFull(a, 90000);
+                double f, w; DateTime fr, wr;
+                if (outp.Length > 0 && ParseStream(outp, out f, out fr, out w, out wr))
+                {
+                    Save(f, fr, w, wr);
+                    return true;
+                }
+            }
+            return false;
+        }
+
         // `ClaudeGauge.exe --statusline` : 표준입력의 JSON 을 읽어 파일에 저장하고 짧은 글자를 출력해요
         public static void Run()
         {
@@ -656,13 +760,7 @@ namespace ClaudeGaugeApp
                     ReadWin(rl, new string[] { "seven_day", "weekly" }, out w, out wr);
                     if (f >= 0 || w >= 0)
                     {
-                        double nowMs = (DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
-                        string c = "{\"t\":" + nowMs.ToString("F0", CultureInfo.InvariantCulture) +
-                                   ",\"f\":" + f.ToString("F1", CultureInfo.InvariantCulture) +
-                                   ",\"fr\":" + ToEpochSec(fr).ToString("F0", CultureInfo.InvariantCulture) +
-                                   ",\"w\":" + w.ToString("F1", CultureInfo.InvariantCulture) +
-                                   ",\"wr\":" + ToEpochSec(wr).ToString("F0", CultureInfo.InvariantCulture) + "}";
-                        File.WriteAllText(FilePath(), c, new UTF8Encoding(false));
+                        Save(f, fr, w, wr);
                         text = "5h " + (f >= 0 ? Math.Round(f).ToString(CultureInfo.InvariantCulture) + "%" : "-") + "  7d " + (w >= 0 ? Math.Round(w).ToString(CultureInfo.InvariantCulture) + "%" : "-");
                     }
                 }
@@ -701,7 +799,8 @@ namespace ClaudeGaugeApp
                 r.Week = (w >= 0 && r.WeekReset != DateTime.MinValue && now > r.WeekReset) ? 0 : w;
                 if (r.Five < 0 && r.Week < 0) return null;
                 r.Stale = (now - saved).TotalMinutes > 20;
-                r.Note = "Claude Code 상태줄 데이터 · " + saved.ToLocalTime().ToString("HH:mm") + " 기준";
+                r.Saved = saved;
+                r.Note = "Claude Code 데이터 · " + saved.ToLocalTime().ToString("HH:mm") + " 기준";
                 return r;
             }
             catch { return null; }
@@ -840,6 +939,42 @@ namespace ClaudeGaugeApp
             catch { return -2; }
         }
 
+        public static string CaptureFull(string args, int timeoutMs)
+        {
+            string claude = FindClaude();
+            if (claude == null) return "";
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                bool viaCmd = claude.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) || claude.EndsWith(".bat", StringComparison.OrdinalIgnoreCase);
+                if (viaCmd) { psi.FileName = "cmd.exe"; psi.Arguments = "/s /c \"\"" + claude + "\" " + args + "\""; }
+                else { psi.FileName = claude; psi.Arguments = args; }
+                psi.WorkingDirectory = Path.GetTempPath();
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardInput = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                psi.StandardOutputEncoding = Encoding.UTF8;
+                StringBuilder sb = new StringBuilder();
+                using (Process p = Process.Start(psi))
+                {
+                    p.OutputDataReceived += delegate(object so, DataReceivedEventArgs ev) { if (ev.Data != null) lock (sb) { if (sb.Length < 2000000) sb.AppendLine(ev.Data); } };
+                    p.ErrorDataReceived += delegate(object so, DataReceivedEventArgs ev) { };
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
+                    try { p.StandardInput.Close(); } catch { }
+                    if (!p.WaitForExit(timeoutMs))
+                    {
+                        try { p.Kill(); } catch { }
+                    }
+                    else p.WaitForExit();
+                }
+                lock (sb) return sb.ToString();
+            }
+            catch { return ""; }
+        }
+
         // claude 를 실행해 화면에 나오는 글자를 돌려받아요 (로그인 상태 확인용)
         public static string Capture(string args, int timeoutMs)
         {
@@ -896,7 +1031,7 @@ namespace ClaudeGaugeApp
     // ------------------------------------------------------------------ app info / paths
     static class AppInfo
     {
-        public const int AppVersion = 8;
+        public const int AppVersion = 9;
 
         public static string DataDir()
         {
@@ -1085,7 +1220,7 @@ namespace ClaudeGaugeApp
         bool updBusy, oldCleaned;
         DateTime nextUpd = DateTime.UtcNow.AddSeconds(30);
         string lastLog;
-        ToolStripMenuItem miAutoUpd, miAutoRenew;
+        ToolStripMenuItem miAutoUpd, miAutoRenew, miProbe;
         bool renewBusy;
         DateTime lastAutoRenew = DateTime.MinValue;
 
@@ -1105,6 +1240,7 @@ namespace ClaudeGaugeApp
         public GaugeForm()
         {
             st = Settings.Load();
+            Fetcher.ProbeEnabled = st.Probe;
             using (Graphics g0 = Graphics.FromHwnd(IntPtr.Zero)) dpiFactor = g0.DpiX / 96f;
 
             FormBorderStyle = FormBorderStyle.None;
@@ -1333,7 +1469,9 @@ namespace ClaudeGaugeApp
             menu.Items.Add(MI("로그인 갱신  (Claude Code를 한 번 실행)", delegate { StartTokenRefresh(true); }));
             miAutoRenew = MI("만료되면 자동으로 갱신", delegate { st.AutoRenew = !st.AutoRenew; st.Save(); });
             menu.Items.Add(miAutoRenew);
-            menu.Items.Add(MI("상태줄 연결 (토큰 없이 사용량 받기)...", delegate { InstallStatusLine(); }));
+            miProbe = MI("Claude Code로 사용량 자동 확인 (10분마다, 토큰 소량 사용)", delegate { st.Probe = !st.Probe; Fetcher.ProbeEnabled = st.Probe; st.Save(); nextSub = DateTime.MinValue; });
+            menu.Items.Add(miProbe);
+            menu.Items.Add(MI("상태줄 연결 (실시간 값, 선택)...", delegate { InstallStatusLine(); }));
             menu.Items.Add(MI("로그인 상태 진단...", delegate { StartDiagnose(); }));
             menu.Items.Add(new ToolStripSeparator());
 
@@ -1438,6 +1576,7 @@ namespace ClaudeGaugeApp
                 miAuto.Checked = GetAutoStart();
                 miAutoUpd.Checked = st.AutoUpdate;
                 miAutoRenew.Checked = st.AutoRenew;
+                miProbe.Checked = st.Probe;
                 miHide.Text = Visible ? "숨기기  (Ctrl+Alt+G)" : "보이기  (Ctrl+Alt+G)";
                 foreach (KeyValuePair<ToolStripMenuItem, double> kv in sizeItems) kv.Key.Checked = Math.Abs(kv.Value - st.Scale) < 0.02;
                 foreach (KeyValuePair<ToolStripMenuItem, double> kv in opacItems) kv.Key.Checked = (int)kv.Value == st.OpacityPct;
