@@ -717,6 +717,41 @@ namespace ClaudeGaugeApp
             return f >= 0 || w >= 0;
         }
 
+        // 진단용: 한 번 실행해서 무슨 일이 일어났는지 보여줘요 (토큰·대화 내용은 포함하지 않아요)
+        public static string ProbeReport()
+        {
+            StringBuilder sb = new StringBuilder();
+            string err;
+            string outp = TokenRefresher.CaptureFull("-p \".\" --output-format stream-json --verbose", 90000, out err);
+            sb.AppendLine("출력 " + outp.Length + "자");
+            List<string> types = new List<string>();
+            List<string> rl = new List<string>();
+            foreach (string line in outp.Split('\n'))
+            {
+                string l = line.Trim();
+                if (l.Length < 2 || l[0] != '{') continue;
+                try
+                {
+                    Dictionary<string, object> d = MiniJson.Parse(l) as Dictionary<string, object>;
+                    object t;
+                    if (d != null && d.TryGetValue("type", out t) && t != null)
+                    {
+                        string ts = t.ToString();
+                        if (!types.Contains(ts)) types.Add(ts);
+                        if (ts == "rate_limit_event") rl.Add(l.Length > 500 ? l.Substring(0, 500) + "..." : l);
+                    }
+                }
+                catch { }
+            }
+            sb.AppendLine("이벤트 종류: " + (types.Count == 0 ? "(없음)" : string.Join(", ", types.ToArray())));
+            foreach (string x in rl) sb.AppendLine("rate_limit_event: " + x);
+            if (rl.Count == 0) sb.AppendLine("rate_limit_event: 없음");
+            double f, w; DateTime fr, wr;
+            sb.AppendLine("사용률 해석: " + (ParseStream(outp, out f, out fr, out w, out wr) ? "성공 (5시간 " + f.ToString("F1", CultureInfo.InvariantCulture) + "%, 주간 " + w.ToString("F1", CultureInfo.InvariantCulture) + "%)" : "값을 찾지 못함"));
+            if (err.Length > 0) sb.AppendLine("오류 출력: " + (err.Length > 400 ? err.Substring(0, 400) + "..." : err));
+            return sb.ToString();
+        }
+
         public static bool ProbeHeadless()
         {
             lastProbe = DateTime.UtcNow;
@@ -941,8 +976,15 @@ namespace ClaudeGaugeApp
 
         public static string CaptureFull(string args, int timeoutMs)
         {
+            string e;
+            return CaptureFull(args, timeoutMs, out e);
+        }
+
+        public static string CaptureFull(string args, int timeoutMs, out string errText)
+        {
+            errText = "";
             string claude = FindClaude();
-            if (claude == null) return "";
+            if (claude == null) { errText = "claude 프로그램을 찾지 못했어요"; return ""; }
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo();
@@ -957,22 +999,25 @@ namespace ClaudeGaugeApp
                 psi.RedirectStandardError = true;
                 psi.StandardOutputEncoding = Encoding.UTF8;
                 StringBuilder sb = new StringBuilder();
+                StringBuilder eb = new StringBuilder();
                 using (Process p = Process.Start(psi))
                 {
                     p.OutputDataReceived += delegate(object so, DataReceivedEventArgs ev) { if (ev.Data != null) lock (sb) { if (sb.Length < 2000000) sb.AppendLine(ev.Data); } };
-                    p.ErrorDataReceived += delegate(object so, DataReceivedEventArgs ev) { };
+                    p.ErrorDataReceived += delegate(object so, DataReceivedEventArgs ev) { if (ev.Data != null) lock (eb) { if (eb.Length < 4000) eb.AppendLine(ev.Data); } };
                     p.BeginOutputReadLine();
                     p.BeginErrorReadLine();
                     try { p.StandardInput.Close(); } catch { }
                     if (!p.WaitForExit(timeoutMs))
                     {
                         try { p.Kill(); } catch { }
+                        errText = "(시간 초과) ";
                     }
                     else p.WaitForExit();
                 }
+                lock (eb) errText += eb.ToString().Trim();
                 lock (sb) return sb.ToString();
             }
-            catch { return ""; }
+            catch (Exception ex) { errText = "실행 오류: " + ex.Message; return ""; }
         }
 
         // claude 를 실행해 화면에 나오는 글자를 돌려받아요 (로그인 상태 확인용)
@@ -1031,7 +1076,7 @@ namespace ClaudeGaugeApp
     // ------------------------------------------------------------------ app info / paths
     static class AppInfo
     {
-        public const int AppVersion = 9;
+        public const int AppVersion = 10;
 
         public static string DataDir()
         {
@@ -1472,7 +1517,7 @@ namespace ClaudeGaugeApp
             miProbe = MI("Claude Code로 사용량 자동 확인 (10분마다, 토큰 소량 사용)", delegate { st.Probe = !st.Probe; Fetcher.ProbeEnabled = st.Probe; st.Save(); nextSub = DateTime.MinValue; });
             menu.Items.Add(miProbe);
             menu.Items.Add(MI("상태줄 연결 (실시간 값, 선택)...", delegate { InstallStatusLine(); }));
-            menu.Items.Add(MI("로그인 상태 진단...", delegate { StartDiagnose(); }));
+            menu.Items.Add(MI("로그인 상태 진단 (시험 실행 포함, 최대 2분)...", delegate { StartDiagnose(); }));
             menu.Items.Add(new ToolStripSeparator());
 
             ToolStripMenuItem show = new ToolStripMenuItem("표시 항목");
@@ -1894,11 +1939,12 @@ namespace ClaudeGaugeApp
             {
                 string info = Fetcher.Diagnose();
                 string status = TokenRefresher.Capture("auth status", 20000);
-                string text = info + "\r\nclaude auth status:\r\n" + status;
+                string probe = StatusBridge.ProbeReport();
+                string text = "앱 버전: v" + AppInfo.AppVersion + "\r\n" + info + "\r\nclaude auth status:\r\n" + status + "\r\n\r\n사용량 확인 시험 실행:\r\n" + probe;
                 Post(delegate
                 {
                     try { Clipboard.SetText(text); } catch { }
-                    MessageBox.Show(text + "\r\n\r\n(이 내용은 클립보드에 복사됐어요. 토큰 값은 들어 있지 않아요)", "로그인 상태 진단", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    MessageBox.Show(text + "\r\n(이 내용은 클립보드에 복사됐어요. 토큰 값은 들어 있지 않아요)", "로그인 상태 진단", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 });
             });
         }
